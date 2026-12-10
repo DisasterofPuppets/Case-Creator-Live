@@ -1205,6 +1205,10 @@ narrow: false,
     return !bins.some(p => p.id !== exceptId &&
       row < p.row + (p.rowSpan || 1) && p.row < row + rs && col < p.col + (p.colSpan || 1) && p.col < col + cs);
   }
+  // Overlap check limited to bins sharing any of the given levels (catches clashes on hidden levels).
+  levelsFree(bins, exceptId, row, col, rs, cs, levels) {
+    return this.overlapFree(bins.filter(b => (b.levels || []).some(l => levels.includes(l))), exceptId, row, col, rs, cs);
+  }
   reorderLevels(cs, from, to) {
     const order = cs.levels.map((_, i) => i);
     const [moved] = order.splice(from, 1);
@@ -2857,7 +2861,9 @@ narrow: false,
         if (dd.type === 'resize') {
           if (!dd.moved) { this.setState({ selBinId: dd.id, drag: null }); return; }
           const gm = dd.geom;
-          if (this.overlapFree(visible, dd.id, gm.row, gm.col, gm.rowSpan, gm.colSpan)) this.updateBin(cs, dd.id, gm);
+          const rb = bins.find(b => b.id === dd.id);
+          if (this.overlapFree(visible, dd.id, gm.row, gm.col, gm.rowSpan, gm.colSpan) && this.levelsFree(bins, dd.id, gm.row, gm.col, gm.rowSpan, gm.colSpan, (rb && rb.levels) || [])) this.updateBin(cs, dd.id, gm);
+          else this.toast('Unable to place bin as another occupies that space.');
           this.setState({ drag: null, selBinId: dd.id });
           return;
         }
@@ -2870,16 +2876,18 @@ narrow: false,
             return;
           }
           if (!dd.moved) { this.setState({ selBinId: dd.id, drag: null }); return; }
-          if (this.overlapFree(visible, dd.id, dd.toR, dd.toC, p.rowSpan || 1, p.colSpan || 1)) this.updateBin(cs, dd.id, { row: dd.toR, col: dd.toC });
+          if (this.overlapFree(visible, dd.id, dd.toR, dd.toC, p.rowSpan || 1, p.colSpan || 1) && this.levelsFree(bins, dd.id, dd.toR, dd.toC, p.rowSpan || 1, p.colSpan || 1, p.levels || [])) this.updateBin(cs, dd.id, { row: dd.toR, col: dd.toC });
+          else this.toast('Unable to place bin as another occupies that space.');
           this.setState({ drag: null, selBinId: dd.id });
         } else {
           const r = Math.min(dd.r0, dd.r1), c = Math.min(dd.c0, dd.c1);
           const rs = Math.abs(dd.r1 - dd.r0) + 1, ccs = Math.abs(dd.c1 - dd.c0) + 1;
-          if (this.overlapFree(visible, null, r, c, rs, ccs)) {
-            const bin = { id: 'b' + Date.now() + Math.random().toString(36).slice(2, 6), label: '', row: r, col: c, rowSpan: rs, colSpan: ccs, levels: this.state.lastAllLevels ? allLevelIdx() : [activeLevel], notes: '', image: null };
+          const newLvls = this.state.lastAllLevels ? allLevelIdx() : [activeLevel];
+          if (this.overlapFree(visible, null, r, c, rs, ccs) && this.levelsFree(bins, null, r, c, rs, ccs, newLvls)) {
+            const bin = { id: 'b' + Date.now() + Math.random().toString(36).slice(2, 6), label: '', row: r, col: c, rowSpan: rs, colSpan: ccs, levels: newLvls, notes: '', image: null };
             this.updateCase(cs.id, { bins: bins.concat(bin) });
             this.setState({ drag: null, selBinId: bin.id, justCreatedBinId: bin.id });
-          } else this.setState({ drag: null });
+          } else { this.setState({ drag: null }); this.toast('Unable to place bin as another occupies that space.'); }
         }
       };
       vals.onGridCancel = () => this.setState({ drag: null, hoverEdge: null });
@@ -2984,11 +2992,12 @@ narrow: false,
           const rs = Math.min(item.rowSpan, rows), csp = Math.min(item.colSpan, cols);
           const r = Math.min(Math.max(1, cell.r - d2.offR), rows - rs + 1);
           const c = Math.min(Math.max(1, cell.c - d2.offC), cols - csp + 1);
-          if (!this.overlapFree(visible, null, r, c, rs, csp)) { this.toast("No room there - that would overlap a bin already on the grid."); return; }
+          const holdLvls = st.lastAllLevels ? allLevelIdx() : [activeLevel];
+          if (!this.overlapFree(visible, null, r, c, rs, csp) || !this.levelsFree(bins, null, r, c, rs, csp, holdLvls)) { this.toast('Unable to place bin as another occupies that space.'); return; }
           const nb = {
             id: 'b' + Date.now() + Math.random().toString(36).slice(2, 6),
             label: item.label || '', row: r, col: c, rowSpan: rs, colSpan: csp,
-            levels: st.lastAllLevels ? allLevelIdx() : [activeLevel],
+            levels: holdLvls,
             notes: item.notes || '', image: item.image || null,
             thumbOverride: !!item.thumbOverride, thumbText: item.thumbText || ''
           };
@@ -3169,7 +3178,11 @@ narrow: false,
           },
           posText: this.posLabel(cs, selBin),
           allLevelsChecked: (selBin.levels || []).length === cs.levels.length,
-          onAllLevels: (e) => { this.updateBin(cs, si, { levels: e.target.checked ? allLevelIdx() : [activeLevel] }); this.setState({ lastAllLevels: e.target.checked }); },
+          onAllLevels: (e) => {
+            // Block "All levels" if another bin occupies this footprint on any level.
+            if (e.target.checked && !this.levelsFree(bins, si, selBin.row, selBin.col, selBin.rowSpan || 1, selBin.colSpan || 1, allLevelIdx())) { this.toast('Unable to place bin as another occupies that space.'); return; }
+            this.updateBin(cs, si, { levels: e.target.checked ? allLevelIdx() : [activeLevel] }); this.setState({ lastAllLevels: e.target.checked });
+          },
           levelChecks: cs.levels.map((lv, i) => ({
             name: lv.name, checked: (selBin.levels || []).includes(i),
             dotStyle: { width: '10px', height: '10px', borderRadius: '3px', background: this.levelColor(cs, i), display: 'inline-block', flexShrink: 0 },
@@ -3180,6 +3193,8 @@ narrow: false,
                 if (!lvls.length) { lvls = [i]; }
                 else if (i === min - 1 || i === max + 1) { lvls.push(i); }
                 else if (!lvls.includes(i)) { this.toast('Levels occupied must be contiguous — select a level adjacent to the current range.'); return; }
+                // Block adding a level where another bin already occupies this footprint.
+                if (!this.levelsFree(bins, si, selBin.row, selBin.col, selBin.rowSpan || 1, selBin.colSpan || 1, [i])) { this.toast('Unable to place bin as another occupies that space.'); return; }
               } else {
                 if (lvls.length <= 1) return;
                 if (i === min || i === max) { lvls = lvls.filter(x => x !== i); }
